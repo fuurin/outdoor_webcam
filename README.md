@@ -59,7 +59,7 @@ DeepSleep（約24時間）
 
 ## 開発環境
 
-開発には主に VS Code と PlatformIO を使用します。導入方法と初期設定は [Step 5: VS Code + PlatformIO環境の導入](documents/examples/05_platformio.md) にまとめています。
+開発にはターミナルから PlatformIO Core（CLI）を使用します。導入方法と初期設定は [Step 5: PlatformIO Core（CLI）環境の導入](documents/examples/05_platformio.md) にまとめています。
 
 PlatformIOプロジェクトを `main/` に構築し、アプリケーションコードを `main/src/` で管理します。
 
