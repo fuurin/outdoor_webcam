@@ -28,7 +28,7 @@ documents/
     ├── 02_wifi.md                    # Wi-Fi接続
     ├── 03_microsd.md                 # microSD読み書き
     ├── 04_camera_sd.md               # OV2640撮影とmicroSD保存
-    ├── 05_platformio.md              # VS Code + PlatformIO環境の導入
+    ├── 05_platformio.md              # PlatformIO Core（CLI）環境の導入
     ├── 06_slack_wifi.md              # Wi-Fi経由のSlack画像送信
     ├── 07_deep_sleep.md              # DeepSleepと24時間周期の実行
     ├── 08_lte_soracom.md             # SORACOM SIMによるLTE通信
