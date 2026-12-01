@@ -13,6 +13,7 @@
 # Local credentials and environment variables
 **/secrets.h
 **/credentials.h
+slack_wifi.json
 .env
 .env.*
 !.env.example

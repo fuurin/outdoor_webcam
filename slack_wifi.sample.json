@@ -1,0 +1,6 @@
+{
+  "wifi_ssid": "YOUR_2_4_GHZ_SSID",
+  "wifi_password": "YOUR_WIFI_PASSWORD",
+  "slack_bot_token": "xoxb-YOUR-BOT-TOKEN",
+  "slack_channel_id": "C0123456789"
+}
