@@ -2,15 +2,57 @@
 #include <SD_MMC.h>
 #include <Wire.h>
 #include <esp32s3/spiram.h>
+#include <esp_attr.h>
 #include <esp_camera.h>
+#include <esp_sleep.h>
 #include <esp_system.h>
+#include <time.h>
 
 #include "slack_upload.h"
 
 #define XPOWERS_CHIP_AXP2101
 #include <XPowersLib.h>
 
+#ifndef OUTDOOR_WEBCAM_SLEEP_SECONDS
+#define OUTDOOR_WEBCAM_SLEEP_SECONDS 86400
+#endif
+
 namespace {
+
+constexpr uint64_t kSleepSeconds = OUTDOOR_WEBCAM_SLEEP_SECONDS;
+constexpr time_t kSecondsPerDay = 24 * 60 * 60;
+// タイマー起床をまたいで、今回の起床に割り当てた目標時刻を保持する。
+RTC_DATA_ATTR time_t scheduledWakeUtc = 0;
+
+uint64_t nextSleepSeconds(bool timeSynced) {
+  if (kSleepSeconds != kSecondsPerDay) {
+    return kSleepSeconds;
+  }
+  if (!timeSynced) {
+    if (scheduledWakeUtc != 0) {
+      scheduledWakeUtc += kSecondsPerDay;
+    }
+    Serial.println("No fresh NTP sync. Using the 24-hour sleep interval.");
+    return kSleepSeconds;
+  }
+
+  const time_t now = time(nullptr);
+  if (scheduledWakeUtc == 0) {
+    scheduledWakeUtc = now;
+  }
+  // 早く起床した場合も、今回の目標時刻は消化済みとし、翌日以降を選ぶ。
+  scheduledWakeUtc += kSecondsPerDay;
+  if (scheduledWakeUtc <= now) {
+    scheduledWakeUtc += ((now - scheduledWakeUtc) / kSecondsPerDay + 1) * kSecondsPerDay;
+  }
+
+  struct tm targetUtc{};
+  gmtime_r(&scheduledWakeUtc, &targetUtc);
+  char target[sizeof("2000-01-01 00:00:00")];
+  strftime(target, sizeof(target), "%Y-%m-%d %H:%M:%S", &targetUtc);
+  Serial.printf("Next scheduled wake-up: %s UTC.\n", target);
+  return scheduledWakeUtc - now;
+}
 
 constexpr int kPmuSda = 15;
 constexpr int kPmuScl = 7;
@@ -34,19 +76,15 @@ constexpr CaptureProfile kCaptureProfiles[] = {
 };
 constexpr int kPhotoExposureBias = 2;  // OV2640 auto-exposure target, -2 to +2.
 constexpr unsigned long kExposureSettleMs = 1500;
-// 撮影済みファイルの情報を、シリアルから送信を指示されるまで保持する。
-char photoPath[sizeof("/step6-00000000.jpg")];
-size_t photoWidth;
-size_t photoHeight;
-bool photoReady = false;
+struct Photo {
+  char path[sizeof("/step7-00000000.jpg")];
+  size_t width;
+  size_t height;
+};
 
 XPowersPMU pmu;
 
 bool powerPeripherals() {
-  if (!pmu.begin(Wire, AXP2101_SLAVE_ADDRESS, kPmuSda, kPmuScl)) {
-    return false;
-  }
-
   // ALDO1, ALDO2 and ALDO4 power the camera. ALDO3 powers the microSD.
   if (!pmu.setALDO1Voltage(1800) || !pmu.setALDO2Voltage(2800) ||
       !pmu.setALDO3Voltage(3300) || !pmu.setALDO4Voltage(3000) ||
@@ -59,6 +97,15 @@ bool powerPeripherals() {
   pmu.disableTSPinMeasure();
   delay(100);
   return true;
+}
+
+void powerOffCamera() {
+  const bool aldo1Off = pmu.disableALDO1();
+  const bool aldo2Off = pmu.disableALDO2();
+  const bool aldo4Off = pmu.disableALDO4();
+  if (!aldo1Off || !aldo2Off || !aldo4Off) {
+    Serial.println("ERROR: Could not turn off all camera power rails.");
+  }
 }
 
 esp_err_t initCamera(const CaptureProfile &profile) {
@@ -145,21 +192,21 @@ camera_fb_t *captureWithFallback(int &jpegQuality) {
   return nullptr;
 }
 
-bool savePhoto(camera_fb_t *frame, int jpegQuality) {
+bool savePhoto(camera_fb_t *frame, int jpegQuality, Photo &photo) {
   // 再起動や送信失敗後も、以前に保存した画像を上書きしないファイル名を選ぶ。
   do {
-    snprintf(photoPath, sizeof(photoPath), "/step6-%08lx.jpg",
+    snprintf(photo.path, sizeof(photo.path), "/step7-%08lx.jpg",
              static_cast<unsigned long>(esp_random()));
-  } while (SD_MMC.exists(photoPath));
+  } while (SD_MMC.exists(photo.path));
 
   // フレームを返却する前にJPEGの長さと画像の寸法を控える。
   const size_t expectedBytes = frame->len;
   const size_t width = frame->width;
   const size_t height = frame->height;
-  File file = SD_MMC.open(photoPath, FILE_WRITE);
+  File file = SD_MMC.open(photo.path, FILE_WRITE);
   if (!file) {
     esp_camera_fb_return(frame);
-    Serial.printf("ERROR: Could not open %s for writing.\n", photoPath);
+    Serial.printf("ERROR: Could not open %s for writing.\n", photo.path);
     return false;
   }
 
@@ -169,81 +216,104 @@ bool savePhoto(camera_fb_t *frame, int jpegQuality) {
 
   // 書き込みが途中で止まったファイルを除去する。
   if (written != expectedBytes) {
-    SD_MMC.remove(photoPath);
+    SD_MMC.remove(photo.path);
     Serial.printf("ERROR: Wrote %zu of %zu bytes.\n", written, expectedBytes);
     return false;
   }
 
   // ファイルを開き直し、カード上のサイズが受信したフレームと一致するか確認する。
-  File saved = SD_MMC.open(photoPath, FILE_READ);
+  File saved = SD_MMC.open(photo.path, FILE_READ);
   const bool verified = saved && saved.size() == expectedBytes;
   saved.close();
   if (!verified) {
-    Serial.printf("ERROR: Could not verify the saved size of %s.\n", photoPath);
+    Serial.printf("ERROR: Could not verify the saved size of %s.\n", photo.path);
     return false;
   }
 
   Serial.printf("Saved %s (%zu x %zu, %zu bytes, JPEG quality %d).\n",
-                photoPath, width, height, written, jpegQuality);
-  photoWidth = width;
-  photoHeight = height;
+                photo.path, width, height, written, jpegQuality);
+  photo.width = width;
+  photo.height = height;
   return true;
+}
+
+bool runCaptureAndUpload() {
+  if (!pmu.begin(Wire, AXP2101_SLAVE_ADDRESS, kPmuSda, kPmuScl)) {
+    Serial.println("ERROR: Could not initialize AXP2101.");
+    return false;
+  }
+
+  // この実験では内蔵Wi-Fiを使用するため、LTEとGNSSの給電を止める。
+  const bool modemOff = pmu.disableDC3();
+  const bool gnssOff = pmu.disableBLDO2();
+  if (!modemOff || !gnssOff) {
+    Serial.println("ERROR: Could not turn off all modem power rails.");
+  }
+
+  const size_t psramBytes = psramFound() ? esp_spiram_get_size() : 0;
+  Serial.printf("PSRAM: %zu bytes\n", psramBytes);
+  Photo photo{};
+  bool saved = false;
+  if (psramBytes != kExpectedPsramBytes) {
+    Serial.println("ERROR: Expected 8 MB OPI PSRAM.");
+  } else if (!powerPeripherals()) {
+    Serial.println("ERROR: Could not power camera and microSD via AXP2101.");
+  } else if (!SD_MMC.setPins(kSdClock, kSdCommand, kSdData) ||
+             !SD_MMC.begin("/sdcard", true)) {
+    Serial.println("ERROR: Could not mount microSD in 1-bit mode.");
+  } else {
+    int jpegQuality = 0;
+    camera_fb_t *frame = captureWithFallback(jpegQuality);
+    if (frame) {
+      saved = savePhoto(frame, jpegQuality, photo);
+      esp_camera_deinit();
+    } else {
+      Serial.println("ERROR: Camera capture failed for all profiles.");
+    }
+  }
+
+  powerOffCamera();
+  const bool timeSynced = saved && sendPhotoToSlack(photo.path, photo.width, photo.height);
+  SD_MMC.end();
+  if (!pmu.disableALDO3()) {
+    Serial.println("ERROR: Could not turn off microSD power.");
+  }
+  return timeSynced;
 }
 
 }  // namespace
 
 void setup() {
-  Serial.begin(115200);
-  // USBシリアルの接続を待つが、モニター未接続でも起動を続ける。
   const unsigned long started = millis();
+  Serial.begin(115200);
   while (!Serial && millis() - started < 3000) {
     delay(10);
   }
 
-  // フレームバッファと送信用JPEGに使うPSRAMが想定どおり認識されているか確認する。
-  const size_t psramBytes = psramFound() ? esp_spiram_get_size() : 0;
-  Serial.printf("PSRAM: %zu bytes\n", psramBytes);
-  if (psramBytes != kExpectedPsramBytes) {
-    Serial.println("ERROR: Expected 8 MB OPI PSRAM.");
-    return;
-  }
-
-  if (!powerPeripherals()) {
-    Serial.println("ERROR: Could not power camera and microSD via AXP2101.");
-    return;
-  }
-
-  // 基板のCLK・CMD・DAT0配線に合わせてmicroSDを1ビットモードでマウントする。
-  if (!SD_MMC.setPins(kSdClock, kSdCommand, kSdData) ||
-      !SD_MMC.begin("/sdcard", true)) {
-    Serial.println("ERROR: Could not mount microSD in 1-bit mode.");
-    return;
-  }
-
-  int jpegQuality = 0;
-  camera_fb_t *frame = captureWithFallback(jpegQuality);
-  if (!frame) {
-    Serial.println("ERROR: Camera capture failed for all profiles.");
-    SD_MMC.end();
-    return;
-  }
-
-  // 起動時に1枚保存してカメラを解放する。送信に備えてmicroSDはマウントしたままにする。
-  photoReady = savePhoto(frame, jpegQuality);
-  esp_camera_deinit();
-  if (photoReady) {
-    Serial.println("Enter s to send this JPEG to Slack.");
+  const auto wakeupCause = esp_sleep_get_wakeup_cause();
+  if (wakeupCause == ESP_SLEEP_WAKEUP_TIMER) {
+    Serial.println("Wake-up reason: timer");
   } else {
-    SD_MMC.end();
+    scheduledWakeUtc = 0;
+    Serial.printf("Wake-up reason: non-timer (%d)\n", static_cast<int>(wakeupCause));
   }
+
+  const bool timeSynced = runCaptureAndUpload();
+  const uint64_t sleepSeconds = nextSleepSeconds(timeSynced);
+  const esp_err_t status = esp_sleep_enable_timer_wakeup(sleepSeconds * 1000000ULL);
+  if (status != ESP_OK) {
+    Serial.printf("ERROR: Could not configure timer wake-up (%s).\n",
+                  esp_err_to_name(status));
+    return;
+  }
+
+  Serial.printf("Entering DeepSleep for %llu seconds (awake for %lu ms).\n",
+                static_cast<unsigned long long>(sleepSeconds), millis() - started);
+  Serial.flush();
+  esp_deep_sleep_start();
 }
 
 void loop() {
-  // 起動1回につき送信指示を1回受け付け、試行が終わったらmicroSDをアンマウントする。
-  if (photoReady && Serial.available() && Serial.read() == 's') {
-    photoReady = false;
-    sendPhotoToSlack(photoPath, photoWidth, photoHeight);
-    SD_MMC.end();
-  }
-  delay(20);
+  // タイマー設定エラー時に撮影を繰り返さず待機する。
+  delay(1000);
 }
