@@ -5,6 +5,7 @@
 #include <SD_MMC.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
+#include <esp_sntp.h>
 #include <time.h>
 #include <memory>
 
@@ -23,7 +24,7 @@ constexpr time_t kEarliestValidTime = 1704067200;  // 2024-01-01 UTC
 // Unconfirmedは共有確定の成否が分からない状態。二重投稿を避けるため自動再試行の対象外とする。
 enum class Result { Success, Retryable, Failed, Unconfirmed };
 
-bool connectWifi(const char *ssid, const char *password) {
+bool connectWifi(const char *ssid, const char *password, bool &timeSynced) {
   // Wi-Fi認証情報は実行中だけ使用し、フラッシュへの永続化を無効にする。
   WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
@@ -39,17 +40,25 @@ bool connectWifi(const char *ssid, const char *password) {
     return false;
   }
 
-  // Certificate validation needs a clock with a valid date.
-  configTime(0, 0, "pool.ntp.org", "time.google.com");
-  const unsigned long syncStarted = millis();
-  while (time(nullptr) < kEarliestValidTime && millis() - syncStarted < kTimeoutMs) {
-    delay(100);
+  // RTCに前回の時刻が残っていても、起床時刻の調整には今回の同期を確認する。
+  if (!timeSynced) {
+    configTime(0, 0, "pool.ntp.org", "time.google.com");
+    const unsigned long syncStarted = millis();
+    do {
+      if (sntp_get_sync_status() == SNTP_SYNC_STATUS_COMPLETED &&
+          time(nullptr) >= kEarliestValidTime) {
+        timeSynced = true;
+        break;
+      }
+      delay(100);
+    } while (millis() - syncStarted < kTimeoutMs);
+
+    if (!timeSynced) {
+      Serial.println("ERROR: Time synchronization timed out.");
+    }
   }
-  if (time(nullptr) < kEarliestValidTime) {
-    Serial.println("ERROR: Time synchronization timed out.");
-    return false;
-  }
-  return true;
+  // 前回の時刻が残っていれば、証明書を検証した上で送信を試みられる。
+  return time(nullptr) >= kEarliestValidTime;
 }
 
 bool beginRequest(HTTPClient &http, WiFiClientSecure &tls, const char *url) {
@@ -174,12 +183,12 @@ Result uploadPhoto(uint8_t *jpeg, size_t jpegSize, const char *filename,
 
 }  // namespace
 
-void sendPhotoToSlack(const char *path, size_t width, size_t height) {
+bool sendPhotoToSlack(const char *path, size_t width, size_t height) {
   // 認証情報は起動後にmicroSDから読み込み、設定エラーのログには値を含めない。
   File config = SD_MMC.open(kConfigPath, FILE_READ);
   if (!config || config.isDirectory() || config.size() > 2048) {
     Serial.println("ERROR: Could not read /slack_wifi.json (maximum 2048 bytes).");
-    return;
+    return false;
   }
   JsonDocument settings;
   const auto parseError = deserializeJson(settings, config);
@@ -193,30 +202,33 @@ void sendPhotoToSlack(const char *path, size_t width, size_t height) {
       strspn(token, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-") != strlen(token) ||
       !channel[0] || strspn(channel, "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") != strlen(channel)) {
     Serial.println("ERROR: /slack_wifi.json is invalid.");
-    return;
+    return false;
   }
 
   // 保存済みJPEGをPSRAMへ一度読み込み、再試行でも同じバイト列を使う。
   File photo = SD_MMC.open(path, FILE_READ);
   if (!photo || !photo.size()) {
     Serial.println("ERROR: Could not open the saved JPEG for upload.");
-    return;
+    return false;
   }
   const size_t jpegSize = photo.size();
   std::unique_ptr<uint8_t, decltype(&free)> jpeg(
       static_cast<uint8_t *>(ps_malloc(jpegSize)), free);
   if (!jpeg || photo.read(jpeg.get(), jpegSize) != jpegSize) {
     Serial.println("ERROR: Could not load the saved JPEG into PSRAM.");
-    return;
+    return false;
   }
   photo.close();
 
   // 接続や共有確定前の一時エラーに限り、最大3回までアップロードを試みる。
   Result result = Result::Failed;
+  bool timeSynced = false;
+  bool connectionReady = false;
   for (int attempt = 1; attempt <= kMaxAttempts; ++attempt) {
     Serial.printf("Slack upload attempt %d/%d.\n", attempt, kMaxAttempts);
-    if ((WiFi.status() == WL_CONNECTED && time(nullptr) >= kEarliestValidTime) ||
-        connectWifi(ssid, password)) {
+    connectionReady = (connectionReady && WiFi.status() == WL_CONNECTED) ||
+                      connectWifi(ssid, password, timeSynced);
+    if (connectionReady) {
       result = uploadPhoto(jpeg.get(), jpegSize, path + 1, token, channel, width, height);
     } else {
       result = Result::Retryable;
@@ -229,6 +241,9 @@ void sendPhotoToSlack(const char *path, size_t width, size_t height) {
     }
   }
   // 送信処理が終わったらWi-Fiを停止する。JPEGはmicroSDに保持する。
+  if (esp_sntp_enabled()) {
+    esp_sntp_stop();
+  }
   WiFi.mode(WIFI_OFF);
 
   if (result == Result::Success) {
@@ -239,4 +254,5 @@ void sendPhotoToSlack(const char *path, size_t width, size_t height) {
     Serial.println("ERROR: Slack upload failed.");
   }
   Serial.printf("JPEG retained on microSD: %s\n", path);
+  return timeSynced;
 }
