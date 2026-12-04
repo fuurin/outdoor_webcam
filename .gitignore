@@ -9,11 +9,14 @@
 .pio/
 .pioenvs/
 .piolibdeps/
+/src/idf_component.yml
+/src/idf_component.yml.orig
 
 # Local credentials and environment variables
 **/secrets.h
 **/credentials.h
 slack_wifi.json
+slack_lte.json
 .env
 .env.*
 !.env.example
