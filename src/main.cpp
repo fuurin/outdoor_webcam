@@ -1,7 +1,11 @@
 #include <Arduino.h>
 #include <SD_MMC.h>
 #include <Wire.h>
+#if OUTDOOR_WEBCAM_LTE
+#include <esp_psram.h>
+#else
 #include <esp32s3/spiram.h>
+#endif
 #include <esp_attr.h>
 #include <esp_camera.h>
 #include <esp_sleep.h>
@@ -243,14 +247,19 @@ bool runCaptureAndUpload() {
     return false;
   }
 
-  // この実験では内蔵Wi-Fiを使用するため、LTEとGNSSの給電を止める。
+  // 起動時はモデム、レベル変換、GNSSの給電を止める。
   const bool modemOff = pmu.disableDC3();
   const bool gnssOff = pmu.disableBLDO2();
-  if (!modemOff || !gnssOff) {
+  const bool levelShifterOff = pmu.disableBLDO1();
+  if (!modemOff || !gnssOff || !levelShifterOff) {
     Serial.println("ERROR: Could not turn off all modem power rails.");
   }
 
+#if OUTDOOR_WEBCAM_LTE
+  const size_t psramBytes = psramFound() ? esp_psram_get_size() : 0;
+#else
   const size_t psramBytes = psramFound() ? esp_spiram_get_size() : 0;
+#endif
   Serial.printf("PSRAM: %zu bytes\n", psramBytes);
   Photo photo{};
   bool saved = false;
@@ -273,7 +282,11 @@ bool runCaptureAndUpload() {
   }
 
   powerOffCamera();
+#if OUTDOOR_WEBCAM_LTE
+  const bool timeSynced = saved && sendPhotoToSlack(photo.path, photo.width, photo.height, pmu);
+#else
   const bool timeSynced = saved && sendPhotoToSlack(photo.path, photo.width, photo.height);
+#endif
   SD_MMC.end();
   if (!pmu.disableALDO3()) {
     Serial.println("ERROR: Could not turn off microSD power.");
