@@ -1,6 +1,6 @@
 # Step 8 — SIM7080GでJPEGをSlackに送る
 
-LILYGO T-SIM7080G-S3で撮影・保存したJPEGを、SIM7080Gのデータ回線からSlackに共有する。まず手持ちのスマートフォンのnano SIMで試し、SORACOM SIM入手後に同じ手順を繰り返す。
+LILYGO T-SIM7080G-S3で撮影・保存したJPEGを、SIM7080Gのデータ回線からSlackに共有する。手持ちのNUROモバイルのnano SIMで初回試験を実施した。次はソフトバンク経由の1NCE SIMでLTE-Mを試す。
 
 ## 手持ちSIMの対応条件
 
@@ -50,11 +50,18 @@ nano SIMはカードの物理サイズ。SIM7080Gの無線方式はLTE-M（Cat-M
 | `Time synchronization timed out` | DNSとUDP 123の疎通を確認。有効なRTC時刻がない場合はTLS送信をスキップ |
 | SlackのHTTP・APIエラー | HTTPステータス、権限、チャンネル参加、証明書チェーン、JPEGサイズと通信時間を確認 |
 
-## SORACOM SIMでの確認
+## 1NCE SIMでの次回試験
 
-**現在はSIMの入手待ち。** 次に購入するのは、ドコモ回線のLTE-Mに対応した「SORACOM Air SIMカード plan-D サイズ:ナノ（データ通信のみ/D-500MB）」。到着後に、NUROモバイルで使った基板・アンテナ・試験場所でLTE-Mの比較試験を再開する。[購入予定のSIM](https://soracom.jp/store/13380/) · [日本カバレッジ](https://www.soracom.jp/services/air/japan_coverage/)
+**現在はSIMの入手待ち。** 法人経由でソフトバンクの「1NCE IoTフラットレート」のカード型SIMを調達し、ナノサイズで使う。ソフトバンクの案内では、日本国内の対応方式は4GとLTE-M。SIM7080Gを使う本試験ではLTE-Mを選ぶ。[ソフトバンクの1NCE製品情報](https://www.softbank.jp/business/service/iot/1nce/)
 
-1. 購入前に設置場所のドコモLTE-Mエリアを確認する。SORACOMの国内動作確認済みモジュール一覧ではSIM7080Gの掲載を確認できなかったため、この組み合わせでの接続可否は到着後の試験で確認する。[国内の動作確認済みモジュール](https://www.soracom.jp/store/soracom-confirmed-modules/)
+1. 到着後、1NCEポータルでSIMの状態と指定APNを確認する。microSDの `slack_lte.json` に指定APNと `rat: lte-m` を設定する。公式資料はIPv4を指定し、ユーザー名・パスワードは空欄としている。現行版では `auth: none` で初回試験を行う。PPPでPAPを要求された場合は、空の認証情報を扱えるか確認する。[1NCEのAPN設定](https://help.1nce.com/docs/connectivity-services/connectivity-services-data-services/data-services-apn/) · [新規SIMの既定APNに関する案内](https://help.1nce.com/platform-migration/breaking-changes/)
+2. NUROモバイルの試験と同じ基板・アンテナ・場所で60秒版を実行し、網登録、PPP接続、Slack投稿のログを確認する。接続できない場合は `CEREG`、`CGATT`、`CSQ` を比較する。投稿成功後はポータルで通信量を確認する。500MBは最大10年間で使う容量なので、60秒版の連続運転は初期確認までとする。[ソフトバンクの1NCE料金・仕様](https://www.softbank.jp/business/service/iot/1nce/)
+
+## SORACOM SIMでの確認（代替候補）
+
+候補は、ドコモ回線のLTE-Mに対応した「SORACOM Air SIMカード plan-D サイズ:ナノ（データ通信のみ/D-500MB）」。[SORACOMの商品ページ](https://soracom.jp/store/13380/) · [日本カバレッジ](https://soracom.jp/services/air/japan_coverage/)
+
+1. 設置場所のドコモLTE-Mエリアを確認する。SORACOMの国内動作確認済みモジュール一覧ではSIM7080Gの掲載を確認できなかったため、この組み合わせでの接続可否は実機で確認する。[国内の動作確認済みモジュール](https://www.soracom.jp/store/soracom-confirmed-modules/)
 2. ユーザーコンソールに登録し、SIMの状態を確認する。電源を切ってnano SIMを交換し、microSD上の設定を候補プランの公開設定に更新する。`rat` は `lte-m`、`auth` は `pap` を選択し、公式の「アクセスポイント名(APN)の設定」表からAPN・ユーザー名・パスワードを転記する。公式表はPAPとCHAPを案内している。LTEビルドで使うArduinoのSDKはPPP PAPを有効にしている。[SORACOMの公式APN表](https://www.soracom.jp/start/)
 3. 手持ちSIMと同じ60秒試験を行い、コンソールのセッション・通信量とSlack画像、microSDのJPEG、起床と電源停止ログを照合する。通過後に `outdoor-webcam-lte` を書き込み、バッテリーで翌日の起床と投稿、通信時ピークとDeepSleep時の電流を確認する。
 
@@ -87,4 +94,4 @@ Step 7の固定60秒版は18650バッテリーで起床を確認済み。固定2
 - 両方でJPEGを保存・保持し、モデムが電源断に応答した後、60秒DeepSleepへ移行した。LTE-M試験ではタイマー起床後のUSB再接続と次の撮影も確認した。
 - 次回はタイムアウト行の `CEREG`（網登録）、`CGATT`（パケット接続）、`CSQ`（信号品質）を記録する。各項目の `-1` は取得できなかったことを示す。`CEREG=2` は探索中、`1` と `5` は登録済み、`CGATT=0` は未接続、`CSQ=99` は信号品質不明。モデム付近の赤LEDにはモデムの状態表示と回線状態表示がある。[SIMCom ATコマンド資料](https://github.com/Xinyuan-LilyGO/LilyGo-T-SIM7080G/tree/master/datasheet) · [LILYGOのLED資料](https://github.com/Xinyuan-LilyGO/LilyGo-T-SIM7080G#8%EF%B8%8F%E2%83%A3-on-board-led)
 - 診断ログ追加後のLTE-M再試験では `CEREG=2, CGATT=0, CSQ=23`。SIMは認識され、信号強度の測定値は取得できたが、タイムアウト時点で登録探索中かつパケット未接続だった。測定値から接続先事業者や契約の対応可否は判定できない。317,017バイトのJPEGを保持し、モデム給電停止後に60秒DeepSleepへ移行した。
-- SORACOM SIMでの比較、実機のPPP・NTP・TLSとSlack投稿成功、24時間周期と電力測定は未検証。
+- 次回は1NCE SIMの入手後に比較試験を行う。実機のPPP・NTP・TLSとSlack投稿成功、24時間周期と電力測定は未検証。
