@@ -9,6 +9,7 @@
 #include <time.h>
 
 #include "slack_upload.h"
+#include "wake_schedule.h"
 
 #define XPOWERS_CHIP_AXP2101
 #include <XPowersLib.h>
@@ -20,9 +21,14 @@
 namespace {
 
 constexpr uint64_t kSleepSeconds = OUTDOOR_WEBCAM_SLEEP_SECONDS;
-constexpr time_t kSecondsPerDay = 24 * 60 * 60;
 // タイマー起床をまたいで、今回の起床に割り当てた目標時刻を保持する。
 RTC_DATA_ATTR time_t scheduledWakeUtc = 0;
+RTC_DATA_ATTR time_t firstWakeUtc = 0;
+constexpr time_t kEarlyWakeToleranceSeconds = 60;
+
+constexpr time_t earlyWakeDelay(time_t target, time_t now) {
+  return target - now > kEarlyWakeToleranceSeconds ? target - now : 0;
+}
 
 uint64_t nextSleepSeconds(bool timeSynced) {
   if (kSleepSeconds != kSecondsPerDay) {
@@ -37,20 +43,14 @@ uint64_t nextSleepSeconds(bool timeSynced) {
   }
 
   const time_t now = time(nullptr);
-  if (scheduledWakeUtc == 0) {
-    scheduledWakeUtc = now;
-  }
-  // 早く起床した場合も、今回の目標時刻は消化済みとし、翌日以降を選ぶ。
-  scheduledWakeUtc += kSecondsPerDay;
-  if (scheduledWakeUtc <= now) {
-    scheduledWakeUtc += ((now - scheduledWakeUtc) / kSecondsPerDay + 1) * kSecondsPerDay;
-  }
+  scheduledWakeUtc = nextNoonJst(now, scheduledWakeUtc);
 
-  struct tm targetUtc{};
-  gmtime_r(&scheduledWakeUtc, &targetUtc);
+  struct tm targetJst{};
+  const time_t localTarget = scheduledWakeUtc + kJstOffset;
+  gmtime_r(&localTarget, &targetJst);
   char target[sizeof("2000-01-01 00:00:00")];
-  strftime(target, sizeof(target), "%Y-%m-%d %H:%M:%S", &targetUtc);
-  Serial.printf("Next scheduled wake-up: %s UTC.\n", target);
+  strftime(target, sizeof(target), "%Y-%m-%d %H:%M:%S", &targetJst);
+  Serial.printf("Next scheduled wake-up: %s JST.\n", target);
   return scheduledWakeUtc - now;
 }
 
@@ -84,17 +84,13 @@ struct Photo {
 
 XPowersPMU pmu;
 
-bool powerPeripherals() {
-  // ALDO1, ALDO2 and ALDO4 power the camera. ALDO3 powers the microSD.
+bool powerCamera() {
+  // ALDO1, ALDO2 and ALDO4 power the camera.
   if (!pmu.setALDO1Voltage(1800) || !pmu.setALDO2Voltage(2800) ||
-      !pmu.setALDO3Voltage(3300) || !pmu.setALDO4Voltage(3000) ||
-      !pmu.enableALDO1() || !pmu.enableALDO2() ||
-      !pmu.enableALDO3() || !pmu.enableALDO4()) {
+      !pmu.setALDO4Voltage(3000) || !pmu.enableALDO1() ||
+      !pmu.enableALDO2() || !pmu.enableALDO4()) {
     return false;
   }
-
-  // TS端子の測定を無効にし、周辺機器の電源が安定するまで待つ。
-  pmu.disableTSPinMeasure();
   delay(100);
   return true;
 }
@@ -237,10 +233,50 @@ bool savePhoto(camera_fb_t *frame, int jpegQuality, Photo &photo) {
   return true;
 }
 
-bool runCaptureAndUpload() {
+bool capturePhoto(Photo &photo, unsigned long &captureMs) {
+  const size_t psramBytes = psramFound() ? esp_spiram_get_size() : 0;
+  Serial.printf("PSRAM: %zu bytes\n", psramBytes);
+  if (psramBytes != kExpectedPsramBytes) {
+    Serial.println("ERROR: Expected 8 MB OPI PSRAM.");
+    return false;
+  }
+  if (!powerCamera()) {
+    Serial.println("ERROR: Could not power camera via AXP2101.");
+    return false;
+  }
+
+  int jpegQuality = 0;
+  camera_fb_t *frame = captureWithFallback(jpegQuality);
+  if (!frame) {
+    Serial.println("ERROR: Camera capture failed for all profiles.");
+    return false;
+  }
+  captureMs = millis();
+  const bool saved = savePhoto(frame, jpegQuality, photo);
+  esp_camera_deinit();
+  return saved;
+}
+
+StartupPower readStartupPower() {
+  const bool vbusPresent = pmu.isVbusIn();
+  uint16_t batteryMillivolts = 0;
+  if (pmu.enableBattVoltageMeasure()) {
+    // 周辺機器やWi-Fiを起動する前にADCの測定を待つ。
+    delay(100);
+    const uint16_t measured = pmu.getBattVoltage();
+    if (measured > 0 && measured <= 5000) {
+      batteryMillivolts = measured;
+    }
+    pmu.disableBattVoltageMeasure();
+  }
+  return {batteryMillivolts, vbusPresent};
+}
+
+uint64_t runCycle(unsigned long bootMs, bool timerWake) {
   if (!pmu.begin(Wire, AXP2101_SLAVE_ADDRESS, kPmuSda, kPmuScl)) {
     Serial.println("ERROR: Could not initialize AXP2101.");
-    return false;
+    firstWakeUtc = 0;
+    return nextSleepSeconds(false);
   }
 
   // この実験では内蔵Wi-Fiを使用するため、LTEとGNSSの給電を止める。
@@ -250,35 +286,59 @@ bool runCaptureAndUpload() {
     Serial.println("ERROR: Could not turn off all modem power rails.");
   }
 
-  const size_t psramBytes = psramFound() ? esp_spiram_get_size() : 0;
-  Serial.printf("PSRAM: %zu bytes\n", psramBytes);
-  Photo photo{};
-  bool saved = false;
-  if (psramBytes != kExpectedPsramBytes) {
-    Serial.println("ERROR: Expected 8 MB OPI PSRAM.");
-  } else if (!powerPeripherals()) {
-    Serial.println("ERROR: Could not power camera and microSD via AXP2101.");
-  } else if (!SD_MMC.setPins(kSdClock, kSdCommand, kSdData) ||
-             !SD_MMC.begin("/sdcard", true)) {
-    Serial.println("ERROR: Could not mount microSD in 1-bit mode.");
+  pmu.disableTSPinMeasure();
+  const StartupPower power = readStartupPower();
+  bool timeSynced = false;
+  time_t sleepAgainSeconds = 0;
+  if (!pmu.setALDO3Voltage(3300) || !pmu.enableALDO3()) {
+    Serial.println("ERROR: Could not power microSD via AXP2101.");
   } else {
-    int jpegQuality = 0;
-    camera_fb_t *frame = captureWithFallback(jpegQuality);
-    if (frame) {
-      saved = savePhoto(frame, jpegQuality, photo);
-      esp_camera_deinit();
+    delay(100);
+    if (!SD_MMC.setPins(kSdClock, kSdCommand, kSdData) ||
+        !SD_MMC.begin("/sdcard", true)) {
+      Serial.println("ERROR: Could not mount microSD in 1-bit mode.");
     } else {
-      Serial.println("ERROR: Camera capture failed for all profiles.");
+      // 通常版は撮影前に同期し、タイマー起床では早着を確認する。
+      if (kSleepSeconds == kSecondsPerDay) {
+        timeSynced = syncWifiClock();
+        if (timeSynced && scheduledWakeUtc != 0 && firstWakeUtc == 0) {
+          sleepAgainSeconds = earlyWakeDelay(scheduledWakeUtc, time(nullptr));
+        }
+      }
+
+      const time_t bootUtc = timeSynced ? time(nullptr) - (millis() - bootMs) / 1000 : 0;
+      const bool startupNoticeOnly = kSleepSeconds == kSecondsPerDay && !timerWake &&
+                                     (!timeSynced || !isNoonMinuteJst(bootUtc));
+      if (startupNoticeOnly) {
+        Serial.println("Startup outside the noon capture window or time unknown. Skipping capture.");
+        sendStartupNoticeToSlack(bootUtc, timeSynced, power);
+      } else if (sleepAgainSeconds == 0) {
+        Photo photo{};
+        unsigned long captureMs = 0;
+        const bool saved = capturePhoto(photo, captureMs);
+        powerOffCamera();
+        if (saved) {
+          const CaptureTiming timing{
+              bootMs, captureMs, kSleepSeconds, scheduledWakeUtc, firstWakeUtc, power};
+          timeSynced = sendPhotoToSlack(photo.path, photo.width, photo.height, timeSynced, timing);
+        }
+      }
     }
   }
 
-  powerOffCamera();
-  const bool timeSynced = saved && sendPhotoToSlack(photo.path, photo.width, photo.height);
+  stopWifi();
   SD_MMC.end();
   if (!pmu.disableALDO3()) {
     Serial.println("ERROR: Could not turn off microSD power.");
   }
-  return timeSynced;
+  if (sleepAgainSeconds > 0) {
+    firstWakeUtc = time(nullptr) - (millis() - bootMs) / 1000;
+    Serial.printf("Early wake-up. Deferring capture for %lld seconds.\n",
+                  static_cast<long long>(sleepAgainSeconds));
+    return sleepAgainSeconds;
+  }
+  firstWakeUtc = 0;
+  return nextSleepSeconds(timeSynced);
 }
 
 }  // namespace
@@ -291,15 +351,16 @@ void setup() {
   }
 
   const auto wakeupCause = esp_sleep_get_wakeup_cause();
-  if (wakeupCause == ESP_SLEEP_WAKEUP_TIMER) {
+  const bool timerWake = wakeupCause == ESP_SLEEP_WAKEUP_TIMER;
+  if (timerWake) {
     Serial.println("Wake-up reason: timer");
   } else {
     scheduledWakeUtc = 0;
+    firstWakeUtc = 0;
     Serial.printf("Wake-up reason: non-timer (%d)\n", static_cast<int>(wakeupCause));
   }
 
-  const bool timeSynced = runCaptureAndUpload();
-  const uint64_t sleepSeconds = nextSleepSeconds(timeSynced);
+  const uint64_t sleepSeconds = runCycle(started, timerWake);
   const esp_err_t status = esp_sleep_enable_timer_wakeup(sleepSeconds * 1000000ULL);
   if (status != ESP_OK) {
     Serial.printf("ERROR: Could not configure timer wake-up (%s).\n",
