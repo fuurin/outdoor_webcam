@@ -17,10 +17,14 @@ struct CaptureTiming {
   StartupPower power;
 };
 
-// microSD上のWi-Fi設定で接続し、この起動でNTP同期できたかを返す。
+#if OUTDOOR_WEBCAM_LTE
+#include "lte_connection.h"
+bool syncLteClock(LteConnection &lte, JsonDocument &settings, bool &connected);
+#else
 bool syncWifiClock();
+#endif
 void sendStartupNoticeToSlack(time_t bootUtc, bool timeSynced, const StartupPower &power);
 // HTTPS送信で既存接続を再利用し、NTP同期の結果を返す。
 bool sendPhotoToSlack(const char *path, size_t width, size_t height, bool timeSynced,
                       const CaptureTiming &timing);
-void stopWifi();
+void stopNetwork();

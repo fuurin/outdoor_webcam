@@ -1,7 +1,11 @@
 #include <Arduino.h>
 #include <SD_MMC.h>
 #include <Wire.h>
+#if OUTDOOR_WEBCAM_LTE
+#include <esp_psram.h>
+#else
 #include <esp32s3/spiram.h>
+#endif
 #include <esp_attr.h>
 #include <esp_camera.h>
 #include <esp_sleep.h>
@@ -234,7 +238,11 @@ bool savePhoto(camera_fb_t *frame, int jpegQuality, Photo &photo) {
 }
 
 bool capturePhoto(Photo &photo, unsigned long &captureMs) {
+#if OUTDOOR_WEBCAM_LTE
+  const size_t psramBytes = psramFound() ? esp_psram_get_size() : 0;
+#else
   const size_t psramBytes = psramFound() ? esp_spiram_get_size() : 0;
+#endif
   Serial.printf("PSRAM: %zu bytes\n", psramBytes);
   if (psramBytes != kExpectedPsramBytes) {
     Serial.println("ERROR: Expected 8 MB OPI PSRAM.");
@@ -279,10 +287,11 @@ uint64_t runCycle(unsigned long bootMs, bool timerWake) {
     return nextSleepSeconds(false);
   }
 
-  // この実験では内蔵Wi-Fiを使用するため、LTEとGNSSの給電を止める。
+  // 起動時はモデム、レベル変換、GNSSの給電を止める。
   const bool modemOff = pmu.disableDC3();
   const bool gnssOff = pmu.disableBLDO2();
-  if (!modemOff || !gnssOff) {
+  const bool levelShifterOff = pmu.disableBLDO1();
+  if (!modemOff || !gnssOff || !levelShifterOff) {
     Serial.println("ERROR: Could not turn off all modem power rails.");
   }
 
@@ -298,9 +307,18 @@ uint64_t runCycle(unsigned long bootMs, bool timerWake) {
         !SD_MMC.begin("/sdcard", true)) {
       Serial.println("ERROR: Could not mount microSD in 1-bit mode.");
     } else {
+#if OUTDOOR_WEBCAM_LTE
+      JsonDocument lteSettings;
+      LteConnection lte(pmu);
+      bool connected = false;
+#endif
       // 通常版は撮影前に同期し、タイマー起床では早着を確認する。
       if (kSleepSeconds == kSecondsPerDay) {
+#if OUTDOOR_WEBCAM_LTE
+        timeSynced = syncLteClock(lte, lteSettings, connected);
+#else
         timeSynced = syncWifiClock();
+#endif
         if (timeSynced && scheduledWakeUtc != 0 && firstWakeUtc == 0) {
           sleepAgainSeconds = earlyWakeDelay(scheduledWakeUtc, time(nullptr));
         }
@@ -311,7 +329,13 @@ uint64_t runCycle(unsigned long bootMs, bool timerWake) {
                                      (!timeSynced || !isNoonMinuteJst(bootUtc));
       if (startupNoticeOnly) {
         Serial.println("Startup outside the noon capture window or time unknown. Skipping capture.");
+#if OUTDOOR_WEBCAM_LTE
+        if (connected) {
+          sendStartupNoticeToSlack(bootUtc, timeSynced, power);
+        }
+#else
         sendStartupNoticeToSlack(bootUtc, timeSynced, power);
+#endif
       } else if (sleepAgainSeconds == 0) {
         Photo photo{};
         unsigned long captureMs = 0;
@@ -320,13 +344,30 @@ uint64_t runCycle(unsigned long bootMs, bool timerWake) {
         if (saved) {
           const CaptureTiming timing{
               bootMs, captureMs, kSleepSeconds, scheduledWakeUtc, firstWakeUtc, power};
+#if OUTDOOR_WEBCAM_LTE
+          if (kSleepSeconds != kSecondsPerDay) {
+            timeSynced = syncLteClock(lte, lteSettings, connected);
+          }
+          if (!connected) {
+            Serial.println("ERROR: Slack upload failed.");
+            Serial.printf("JPEG retained on microSD: %s\n", photo.path);
+          } else {
+            timeSynced = sendPhotoToSlack(photo.path, photo.width, photo.height, timeSynced, timing);
+          }
+#else
           timeSynced = sendPhotoToSlack(photo.path, photo.width, photo.height, timeSynced, timing);
+#endif
         }
       }
+#if OUTDOOR_WEBCAM_LTE
+      stopNetwork();
+#endif
     }
   }
 
-  stopWifi();
+#if !OUTDOOR_WEBCAM_LTE
+  stopNetwork();
+#endif
   SD_MMC.end();
   if (!pmu.disableALDO3()) {
     Serial.println("ERROR: Could not turn off microSD power.");

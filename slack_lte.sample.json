@@ -1,0 +1,9 @@
+{
+  "apn": "example.invalid",
+  "rat": "lte-m",
+  "auth": "none",
+  "apn_user": "",
+  "apn_password": "",
+  "slack_bot_token": "xoxb-REPLACE-ME",
+  "slack_channel_id": "CREPLACEME"
+}
